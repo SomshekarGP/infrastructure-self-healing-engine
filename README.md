@@ -1,100 +1,55 @@
 # Infrastructure Monitoring and Self-Healing Engine
 
-A modular Python-based infrastructure monitoring engine designed to detect resource utilization issues and eventually perform automated recovery operations.
+A Python learning project for local infrastructure monitoring and eventual controlled self-healing. The current engine performs read-only monitoring; recovery actions are not implemented.
 
-## Implemented Features
+## Implemented features
 
-- Real-time CPU, memory and disk utilization monitoring
-- Configurable warning and critical thresholds
-- Resource health classification
-- Abstract monitoring interface
-- Read-only threshold properties
-- Fail-fast configuration validation
-- Fault isolation for individual monitoring failures
-- Modular and extensible architecture
-- Import-safe application entry point
+- CPU, memory and filesystem utilization using psutil.
+- Abstract monitor interface, configurable validated thresholds and read-only public threshold properties.
+- Structured frozen dataclass results with UTC timestamps and explicit ERROR status for expected OS collection failures.
+- Dependency injection and modular architecture.
+- Concurrent collection with ThreadPoolExecutor (up to five workers) and as_completed.
+- Controlled sequential versus concurrent performance benchmark.
 
-## Technology Stack
-
-- Python
-- psutil
-- Object-Oriented Programming
-- Git and GitHub
-
-## Project Structure
+## Project structure
 
 ```text
-infrastructure_engine/
-├── monitors/
-│   ├── __init__.py
-│   ├── base.py
-│   ├── cpu.py
-│   ├── memory.py
-│   └── disk.py
-├── main.py
-├── requirements.txt
-├── PROJECT_HANDBOOK.md
-├── README.md
-└── .gitignore
+main.py                  # Real monitoring entry point
+benchmark.py             # Simulated workload and timing comparison
+monitors/                # BaseMonitor, CPU, memory and disk collectors
+engine/monitoring.py     # collect() and run_concurrent()
+schemas/monitoring.py    # MonitoringResult
+requirements.txt
+PROJECT_HANDBOOK.md
 ```
 
-## Installation
+## Setup and execution
 
-Create a virtual environment:
-
-```bash
-python -m venv .venv
-```
-
-Activate the virtual environment on Windows:
+Python 3.10+ is required for the type syntax. From the project root on Windows:
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-Install dependencies:
-
-```bash
+python -m venv .venv
+.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-```
-
-## Usage
-
-Configure the disk paths and resource thresholds in `main.py` according to your environment.
-
-Run the monitoring engine:
-
-```bash
 python main.py
+python benchmark.py
 ```
 
-## Engineering Principles
+Configure disk paths and thresholds in main.py for your machine. A nonexistent drive is useful for fault testing but should be removed from normal configuration. Results may appear in completion order rather than configuration order.
 
-- Separation of Concerns
-- Open/Closed Principle
-- Encapsulation
-- Polymorphism
-- DRY
-- Fail-Fast Design
-- Fault Isolation
+## Benchmark results
 
-## Development Roadmap
+User-reported local measurements:
 
-- [x] Project setup
-- [x] System resource monitoring
-- [x] Advanced OOP and modular architecture
-- [ ] Concurrent monitoring
-- [ ] Monitoring rule engine
-- [ ] Automated self-healing
-- [ ] Resilience and recovery strategies
-- [ ] Logging and configuration management
-- [ ] Automated testing
-- [ ] Final integration
+| Workload | Sequential mean | Concurrent mean | Speedup |
+|---|---:|---:|---:|
+| Real monitors (3 runs each) | 1.0022 s | 1.0022 s | 1.00x |
+| Five simulated one-second waits (2 runs each) | 5.0025 s | 1.0023 s | 4.99x |
 
-## Documentation
+The controlled workload showed approximately 79.96% lower elapsed time. Both result-count assertions passed. This is not a general production performance guarantee; the real workload is dominated by CPU sampling. Sequential execution is implemented in benchmark.py rather than the engine.
 
-Refer to `PROJECT_HANDBOOK.md` for detailed architectural explanations, implementation decisions, Python concepts and development progress.
+## Roadmap and limitations
 
-## Project Status
+Continuous monitoring, graceful shutdown, configurable worker count, broader error resilience, network and database collectors, rule evaluation, controlled recovery, logging, configuration and automated regression tests are planned. Unexpected worker exceptions can still propagate. No production self-healing or remote monitoring is implemented.
 
-Under active development. The foundational monitoring engine is implemented. Automated recovery and continuous concurrent monitoring are planned for subsequent development phases.
+See [PROJECT_HANDBOOK.md](PROJECT_HANDBOOK.md) for design decisions, concept explanations, debugging history and verification evidence.

@@ -1,5 +1,7 @@
 # Infrastructure Monitoring and Self-Healing Engine
-Project 02 | Day 1 | Revision 1.0 | 28 November 2026
+Project 02 | Days 1–2 | Revision 2.0 | 1 December 2026
+
+**Reading note:** Sections 1–22 preserve Day 1 history. Sections 23–33 describe the current Day 2 architecture and supersede earlier scope statements.
 
 ## 1. Purpose and scope
 Build a local resource monitoring engine that can eventually detect incidents and execute controlled recovery actions. Current scope is read-only CPU, memory and filesystem capacity monitoring. Recovery, remote monitoring, scheduling and concurrency are not implemented. The initial thresholds are teaching defaults, not production recommendations.
@@ -240,3 +242,215 @@ User reported all four integration tests passed: python main.py executes monitor
 Explain why a constructor raises rather than prints an error (printing continues initialization); why super matters in an overridden constructor (shared validation); why OSError cannot catch startup ValueError (type and location); why properties preserve the public interface; why self.warning in its getter recurses; why imports execute top-level code once normally; why each module imports its own dependencies; and why the main guard protects object construction as well as execution.
 
 Day 1 planned scope is complete. Next proposed session: structured monitoring results, then periodic collection and bounded concurrency. Automated regression tests, configuration files, logging, recovery actions, remote monitoring and production deployment remain future work. No self-healing actions have been implemented.
+
+# Day 2 — Structured results and concurrent orchestration
+
+## 23. Current scope and architecture (supersedes earlier scope statements)
+Day 2, completed 1 December 2026 local time, adds structured results and bounded concurrent collection. Day 1 sections above are retained as historical records; their earlier pending items and reference implementations are not the current architecture. The engine runs one cycle, locally, with up to five worker threads. Sequential execution is retained only in benchmark.py, by the user's choice. Continuous cycles, graceful shutdown, rule evaluation, recovery, remote monitoring, logging and automated tests remain future work.
+
+```text
+main.py (real monitors)       benchmark.py (FakeMonitor)
+          |                            |
+          +-------- inject list -------+
+                       |
+              MonitoringEngine
+              /              \
+      run_concurrent()       collect(monitor)
+              |                    |
+      submit collect tasks    get_usage() -> status()
+              |                    |
+          Future objects <--- MonitoringResult
+              |
+        as_completed() -> result() -> list of results
+```
+
+```text
+infrastructure_engine/
+    main.py
+    benchmark.py
+    monitors/       # base.py, cpu.py, memory.py, disk.py
+    engine/         # __init__.py, monitoring.py
+    schemas/        # __init__.py, monitoring.py
+    requirements.txt
+    README.md
+    PROJECT_HANDBOOK.md
+```
+
+Main is the composition root: it constructs dependencies and displays results. Concrete monitors collect metrics; BaseMonitor validates thresholds and classifies them. The engine orchestrates calls and handles expected collection failures. The schema defines the shared result contract. The benchmark supplies simulated monitors without modifying production classes.
+
+## 24. Dataclasses, identity and immutable snapshots
+A dictionary is flexible but offers no fixed constructor contract. A regular class can define a contract but requires repetitive initialization. The standard-library dataclasses module generates __init__, __repr__ and field-based __eq__ by default. Type annotations do not validate values at runtime. Two independently created instances with equal fields compare equal with ==, but is checks whether they are the same object. Assigning result3 = result1 creates an alias, not a copy. Mutating a shared result could make its usage inconsistent with its status and corrupt historical snapshots.
+
+```python
+# schemas/monitoring.py
+from dataclasses import dataclass
+from datetime import datetime
+
+@dataclass(frozen=True)
+class MonitoringResult:
+    name: str
+    usage: float | None
+    status: str
+    timestamp: datetime
+    error: str | None = None
+```
+
+Frozen dataclasses reject ordinary field assignment with FrozenInstanceError (a subclass of AttributeError). Their generated initializer uses object.__setattr__ internally. Freezing is shallow: a mutable list field could still be modified, and deliberate low-level assignment can bypass the guard. Our fields are immutable values. Each collection creates a new result, not a new monitor. This reduces shared mutable state but does not prove the entire engine thread-safe. The union syntax requires Python 3.10+. Nullable does not mean optional at construction: error is omittable because it has a default. Non-default fields must precede default fields here. ERROR with usage=None means collection failed; CRITICAL means a measurement succeeded and exceeded its threshold. Never substitute zero for a failed measurement.
+
+## 25. Time and freshness
+The datetime module provides datetime, timezone and timedelta. datetime.now(timezone.utc) returns an aware UTC timestamp; datetime.now() normally returns naive local time. Subtracting naive and aware timestamps raises TypeError. UTC makes distributed records easier to compare, assuming clocks are synchronized. astimezone converts an aware timestamp to another zone. A timedelta's seconds attribute is only its normalized seconds component (0 through 86399); total_seconds() includes days and fractions. A result aged 24 hours and 30 seconds has seconds=30 but total_seconds()=86430. Future recovery decisions must consider freshness and clock skew; no freshness policy has been implemented.
+
+For elapsed performance measurements use time.perf_counter(), a monotonic high-resolution clock, rather than wall-clock timestamps. Subtract start from end to obtain elapsed seconds. The format specifier .4f prints four decimal places. Keep display and setup outside the measured interval.
+
+## 26. Dependency injection and method composition
+MonitoringEngine receives a list of monitor objects from its caller. It depends on BaseMonitor's interface rather than constructing CPU or disk objects internally. Adding a new subclass requires caller configuration, not changes to collection logic. Dependency injection is a technique supporting loose coupling and the dependency inversion principle; they are not identical concepts. The annotation list[BaseMonitor] describes expected objects but does not enforce the type at runtime. The engine stores a reference to the list, not a copy. Do not mutate the list or monitor configuration during a cycle.
+
+Calling self.collect(monitor) resolves the concrete monitor's get_usage at runtime, then uses inherited status. The self inside status is the actual concrete monitor instance. collect returns a new MonitoringResult, independent of the monitor. The name attribute is currently a convention, not an enforced abstract member. A test double can implement get_usage with a predictable value and reuse all threshold logic.
+
+## 27. Collection implementation and failure isolation
+Reference reconstruction from reviewed code and user-reported behavior; the complete final local engine file was not supplied.
+
+```python
+# engine/monitoring.py
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from monitors.base import BaseMonitor
+from schemas.monitoring import MonitoringResult
+
+class MonitoringEngine:
+    def __init__(self, monitors: list[BaseMonitor]) -> None:
+        self.monitors = monitors
+
+    def collect(self, monitor: BaseMonitor) -> MonitoringResult:
+        try:
+            usage = monitor.get_usage()
+        except OSError as e:
+            return MonitoringResult(
+                name=monitor.name, usage=None, status="ERROR",
+                timestamp=datetime.now(timezone.utc), error=str(e)
+            )
+        status = monitor.status(usage)
+        return MonitoringResult(
+            name=monitor.name, usage=usage, status=status,
+            timestamp=datetime.now(timezone.utc)
+        )
+
+    def run_concurrent(self) -> list[MonitoringResult]:
+        results = []
+        futures = []
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            for monitor in self.monitors:
+                future = executor.submit(self.collect, monitor)
+                futures.append(future)
+            for future in as_completed(futures):
+                result = future.result()
+                results.append(result)
+        return results
+```
+
+The narrow try block handles expected OSError failures. A failed assignment to usage leaves it unbound in this call; accessing it raises UnboundLocalError. Do not call get_usage again in the handler: the same failure may recur and escape, with implicit exception chaining. monitor.status without parentheses is a bound method, not a status string. Return the same result type on success and failure. The sequential run method originally composed collect in a loop; the user subsequently removed it. list.append mutates a list and returns None, so returning append inside a loop is incorrect and stops the loop early.
+
+## 28. Threads, processes and the GIL
+A process normally has its own virtual address space; threads within it share memory but have separate execution stacks and frames. The OS schedules threads on logical CPUs; threads are not permanently tied to one core. Processes generally cost more to create and communicate across. In conventional GIL-enabled CPython, one thread per interpreter executes Python bytecode at a time. Blocking I/O and sleep can release the GIL. Pure Python CPU-heavy tasks often benefit from multiprocessing instead; native extensions and free-threaded builds can behave differently. CPU monitoring is wait-bound here because cpu_percent(interval=1) waits for sampling, even though it measures CPU activity.
+
+A race condition occurs when correctness depends on timing of concurrent operations. A read-modify-write counter can lose updates if two threads read the same old value before either writes. Exact reproduction depends on implementation and scheduling. A shared threading.Lock used with `with lock:` protects a critical section and releases the lock even on exceptions. Locks are not needed merely because multiple calls use the same local variable name: each collect invocation has its own local frame. self is shared, however, and self.usage would introduce shared mutable state. Local references can also point to shared objects. Our main thread alone appends results; workers return fresh frozen snapshots. Avoid claiming complete thread safety without testing shared dependencies.
+
+## 29. Thread pools, Future objects and context managers
+concurrent.futures is a standard-library module; no installation is required. ThreadPoolExecutor(max_workers=5) manages up to five reusable workers. submit(self.collect, monitor) passes a callable and its argument; submit(self.collect(monitor)) would execute the method immediately in the caller and pass its return value incorrectly. submit returns a Future representing the eventual outcome. done() checks completion or cancellation; running() checks execution; result() waits if necessary and returns the value or re-raises the worker exception; exception() retrieves a worker exception, waiting if necessary; cancel() attempts to cancel a task that has not started.
+
+Submit all tasks before waiting. Calling result() immediately after each submit serializes the workload even with five available workers. For N equal independent waiting tasks of duration d and W workers, ideal elapsed time is ceil(N/W)*d. Ten two-second tasks with three workers take about eight seconds, not seven. Actual scheduling adds overhead.
+
+```text
+Five one-second tasks (idealized)
+Sequential: [1][2][3][4][5]  5 seconds
+Concurrent: [1]             1 second
+            [2]
+            [3]
+            [4]
+            [5]
+```
+
+Iterating over the futures list retrieves results in submission order, even if later tasks finish earlier. as_completed yields completed futures without preserving submission order; already-completed or tied tasks have no guaranteed relative order. With CPU=5s, memory=1s, disk=2s, ordinary iteration retrieves CPU first at 5s; as_completed can retrieve memory at 1s and disk at 2s. Both finish around 5s. Our run_concurrent still returns only after all tasks finish, so immediate alert processing is not implemented. The executor context manager calls shutdown(wait=True) on exit, including exceptional exits. It waits for pending work; it does not forcibly terminate a stuck thread. Unexpected worker exceptions currently propagate through result() and may prevent returning the complete list. Timeouts and resilience remain future work.
+
+## 30. Controlled benchmark and test doubles
+The following reflects the user's submitted benchmark plus the subsequently confirmed count assertions. FakeMonitor inherits validation and classification; calling super().__init__(warning, critical) automatically binds self. Passing self explicitly to this bound method would cause TypeError. Assigning self.warning directly raises AttributeError because the property has no setter. Assigning _warning directly bypasses validation. time.sleep suspends the calling thread, simulating independent waits without network or database dependencies.
+
+```python
+# benchmark.py
+import time
+from monitors.base import BaseMonitor
+from engine.monitoring import MonitoringEngine
+
+class FakeMonitor(BaseMonitor):
+    def __init__(self, name: str, delay: float,
+                 warning: float, critical: float) -> None:
+        super().__init__(warning, critical)
+        self.name = name
+        self.delay = delay
+
+    def get_usage(self) -> float:
+        time.sleep(self.delay)
+        return 85.0
+
+def main():
+    monitors = [
+        FakeMonitor("Fake CPU", 1, 75, 90),
+        FakeMonitor("Fake Memory", 1, 75, 90),
+        FakeMonitor("Fake Disk", 1, 75, 90),
+        FakeMonitor("Fake Network", 1, 75, 90),
+        FakeMonitor("Fake Database", 1, 75, 90)
+    ]
+    engine = MonitoringEngine(monitors)
+    seq_results = []
+    start = time.perf_counter()
+    for monitor in monitors:
+        seq_results.append(engine.collect(monitor))
+    sequential_duration = time.perf_counter() - start
+
+    start = time.perf_counter()
+    concurrent_results = engine.run_concurrent()
+    concurrent_duration = time.perf_counter() - start
+
+    assert len(seq_results) == len(monitors)
+    assert len(concurrent_results) == len(monitors)
+    print(f"Sequential execution time: {sequential_duration:.4f} seconds")
+    print(f"Concurrent execution time: {concurrent_duration:.4f} seconds")
+
+if __name__ == "__main__":
+    main()
+```
+
+Assertions raise AssertionError if false and can be disabled with Python optimization. Use them for test checks, not essential production validation. Equal result counts do not prove equal contents. Comparing entire result lists with == is unsuitable because timestamps differ and completion order can differ. Frozen controls assignment, eq controls value equality. A future test should compare sorted tuples of (name, usage, status, error), excluding timestamps, and verify timestamps separately. Fake Network and Fake Database are labels only, not implemented production collectors.
+
+## 31. Runtime evidence and benchmark interpretation
+All timings and test outcomes below are user-reported, not independently executed against the local repository.
+
+| Workload | Sequential (s) | Concurrent (s) |
+|---|---:|---:|
+| Real monitors run 1 | 1.0040 | 1.0024 |
+| Real monitors run 2 | 1.0014 | 1.0024 |
+| Real monitors run 3 | 1.0011 | 1.0018 |
+| Real average (rounded) | 1.0022 | 1.0022 |
+| Fake monitors run 1 | 5.0027 | 1.0020 |
+| Fake monitors run 2 | 5.0023 | 1.0026 |
+| Fake average | 5.0025 | 1.0023 |
+
+Speedup = sequential/concurrent = 4.99x for the controlled workload. Time reduction = (1 - concurrent/sequential)*100 = 79.96%. Real monitors show no meaningful speedup because the one-second CPU sample dominates. Two controlled trials demonstrate overlap, not a statistically comprehensive performance study. User confirmed both result-count assertions passed on the second controlled run.
+
+Additional evidence: frozen assignment raised FrozenInstanceError; structured CPU result returned HEALTHY and invalid Z drive returned ERROR with usage=None and WinError 3; sequential integration returned five results, including valid C after invalid Z. User marked six concurrent integration checks passed (count, expected disk failure, continuation, result type, timing, possible ordering change). FakeMonitor returned 85.0/WARNING and rejected reversed thresholds with ValueError. Full automated suite and content equivalence checks remain pending.
+
+## 32. Interview revision and mistakes to remember
+- Why use a frozen dataclass? Stable structured snapshots with generated constructor, repr and equality; not runtime validation or deep immutability.
+- Why use UTC timestamps and perf_counter separately? Wall-clock event chronology versus monotonic elapsed duration.
+- Why dependency injection? Substitute real and fake implementations without changing orchestration.
+- Why does super().__init__ omit self? Bound method already receives the instance; parent validation is reused.
+- Why threads for CPU monitoring? Sampling waits, rather than pure Python computation.
+- Why not immediately call future.result after submit? It blocks submission of later tasks.
+- Why as_completed? Retrieve ready futures without waiting behind a slow earlier submission; output order is not guaranteed.
+- Why a context manager? Guaranteed executor shutdown on normal and exceptional exits, with waiting for pending tasks.
+- Why no lock around local usage? Separate invocation frames; shared mutable objects still require care.
+- Why not compare full result lists? Timestamps and ordering can differ; equality is not identity.
+- Why separate benchmark.py? Keep synthetic workloads outside production entry point while reusing collect.
+
+## 33. Next session and limitations
+Revised Day 2 development scope complete. Documentation and Git commit are wrap-up tasks. Day 3 starts with continuous monitoring cycles and graceful shutdown, then broader resilience as appropriate. Fixed five-worker limit, missing measurement validation, lack of worker timeouts, expected-error-only handling, absence of automated tests and no self-healing actions are explicit limitations. Remove the deliberately invalid Z drive from normal configuration after fault testing. Update this living handbook after each session; distinguish observed evidence from reference code and planned features.

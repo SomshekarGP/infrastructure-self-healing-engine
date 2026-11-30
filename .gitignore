@@ -27,3 +27,5 @@ htmlcov/
 
 # Temporary learning experiments
 property_demo.py
+datetime_demo.py
+dataclass_demo.py
