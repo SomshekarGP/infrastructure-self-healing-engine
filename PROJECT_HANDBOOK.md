@@ -1,7 +1,7 @@
 # Infrastructure Monitoring and Self-Healing Engine
-Project 02 | Days 1–2 | Revision 2.0 | 1 December 2026
+Project 02 | Days 1–3 | Revision 3.0 | 2 December 2026
 
-**Reading note:** Sections 1–22 preserve Day 1 history. Sections 23–33 describe the current Day 2 architecture and supersede earlier scope statements.
+**Reading note:** Sections 1–22 preserve Day 1 history; sections 23–33 preserve Day 2 history. Sections 34–48 describe the current Day 3 architecture and supersede earlier scope statements.
 
 ## 1. Purpose and scope
 Build a local resource monitoring engine that can eventually detect incidents and execute controlled recovery actions. Current scope is read-only CPU, memory and filesystem capacity monitoring. Recovery, remote monitoring, scheduling and concurrency are not implemented. The initial thresholds are teaching defaults, not production recommendations.
@@ -454,3 +454,234 @@ Additional evidence: frozen assignment raised FrozenInstanceError; structured CP
 
 ## 33. Next session and limitations
 Revised Day 2 development scope complete. Documentation and Git commit are wrap-up tasks. Day 3 starts with continuous monitoring cycles and graceful shutdown, then broader resilience as appropriate. Fixed five-worker limit, missing measurement validation, lack of worker timeouts, expected-error-only handling, absence of automated tests and no self-healing actions are explicit limitations. Remove the deliberately invalid Z drive from normal configuration after fault testing. Update this living handbook after each session; distinguish observed evidence from reference code and planned features.
+
+# Day 3 — Continuous monitoring, configuration and resilience
+
+## 34. Current scope and architecture
+Day 3 (2 December 2026 local time) completes continuous local monitoring, configurable intervals and worker counts, Ctrl+C shutdown and ordinary worker exception isolation. Sections 1–33 are historical; this section and the following sections supersede their earlier scope statements. No recovery actions, remote monitoring or rule engine have been implemented.
+
+```text
+main() — constructs monitors and engine once; catches KeyboardInterrupt
+  MonitoringEngine.run_forever()
+    while True:
+      run_concurrent() — new bounded executor per cycle
+        submit collect(monitor) for each configured monitor
+        Future -> monitor dictionary
+        as_completed -> future.result()
+          success: existing MonitoringResult
+          ordinary exception: new ERROR MonitoringResult
+        append exactly one result per completed Future
+        return complete list
+      display results
+      sleep(interval)
+```
+
+The engine currently owns both lifecycle and console presentation; this is a deliberate teaching-stage compromise. Later separate reporting from orchestration. The caller owns application shutdown policy. BaseMonitor and MonitoringResult contracts are unchanged.
+
+## 35. Continuous loops, object lifetime and scheduling
+`while True` repeats until interrupted or an exception escapes. Construct monitors and engine once outside the loop. Each call to get_usage samples again; thresholds persist but usage is not cached. Five monitor instances across ten complete cycles produce fifty result snapshots, not fifty monitor instances. Calling run_forever recursively from within its own loop adds stack frames and eventually risks RecursionError; iteration avoids that growth. A cycle collects all results before displaying them. `time.sleep(self.interval)` suspends the calling thread after processing; this is fixed-delay scheduling, not fixed-rate scheduling. With a one-second CPU sample and five-second sleep, cycle starts are roughly six seconds apart plus overhead. The executor is recreated each cycle, so worker reuse is within a cycle, not across cycles. No overlap between cycles is intended.
+
+## 36. Configuration, defaults and read-only properties
+The constructor receives `interval: float = 5.0` and `max_workers: int = 5`. Defaults preserve compatibility with benchmark.py. Use keyword arguments to avoid accidentally passing a worker count as the interval: `MonitoringEngine(monitors, interval=0.5, max_workers=2)`. Validate before storing attributes. A positive fractional interval is valid; zero is rejected by project policy even though sleep(0) is legal. Worker count must be a positive integer, independent of monitor count. A pool with a limit of 100 and five tasks need not create 100 threads; threads are started as needed and idle threads can be reused. Twenty independent two-second tasks with five workers take roughly eight seconds in ideal conditions.
+
+The getters interval and max_workers expose internal `_interval` and `_max_workers` without setters. They reject ordinary public assignment with AttributeError. Direct underscore assignment can bypass the guard, so this is encapsulation by convention, not absolute immutability. Define properties at class scope, not inside __init__. The engine still holds a reference to the caller's monitor list; do not mutate it during collection.
+
+## 37. Type checks, short-circuiting and finite numbers
+`isinstance(interval, (int, float))` accepts either type. bool is a subclass of int, so explicitly reject bool for both configuration parameters. `isinstance(max_workers, int)` returns a boolean, not the worker count; comparing that boolean to zero does not validate the count. `and` stops evaluating at the first false operand, so type checks must precede numeric operations. The standard-library math module requires no installation. `math.isfinite(x)` rejects positive and negative infinity and NaN. NaN is unordered: `nan > 0`, `nan < 0` and `nan == nan` are all false. The old `not (0 < interval)` rejected NaN with ValueError but accepted True and positive infinity; strings and None raised TypeError. The new policy consistently raises ValueError for the twelve tested invalid/valid cases as appropriate. Extremely large integers may still raise OverflowError during conversion in isfinite; large finite values can exceed platform sleep limits. Practical upper bounds remain future work.
+
+## 38. Graceful shutdown and exception hierarchy
+KeyboardInterrupt derives directly from BaseException, not Exception. Catching Exception therefore does not swallow Ctrl+C. The application entry point catches KeyboardInterrupt around run_forever and prints a shutdown message. The executor context manager waits for submitted work on exit; shutdown can be delayed by active tasks. This is not cancellation, a timeout mechanism or a guarantee of immediate termination. SystemExit is also outside Exception. Avoid catching BaseException merely to keep monitoring running.
+
+## 39. Future-to-monitor mapping and object references
+A Future is hashable and can serve as a dictionary key. `futures[future] = monitor` stores a reference to an existing monitor, not a copy or a new instance. `monitor = futures[future]` retrieves that reference. Iterating a dictionary yields keys, so `as_completed(futures)` receives Future objects. The Future does not expose a public monitor attribute. The mapping is needed even if the task fails before producing a result. Indexing rather than get is intentional: a missing key indicates a broken internal invariant. Completion order is not guaranteed. Only the orchestration thread writes the dictionary and result list in this implementation.
+
+## 40. Exception propagation and layered fault isolation
+`collect()` catches OSError around get_usage only, converting expected collection failures to ERROR with usage=None. A RuntimeError from get_usage escapes collect and is stored by the executor in its Future. Calling future.result() re-raises it in the caller thread. The new narrow `except Exception` around result() converts ordinary unexpected worker failures into an ERROR snapshot and continues. It does not cover submission failures, failures in the handler itself, or indefinitely blocked workers. `monitor.name` is still a convention, not an enforced abstract contract. Broad worker-boundary handling can hide programming bugs unless diagnostics are recorded; currently only str(e) is retained, not the exception type or traceback. Logging is planned.
+
+Returning an exception object is not raising it. `return RuntimeError("...")` returns a normal object that later causes a TypeError during numeric classification; `raise RuntimeError("...")` signals the intended failure. Similarly, returning None violates the annotated float contract without immediately raising. Annotations are not runtime enforcement.
+
+## 41. Assignment, return and collection invariants
+`collect()` processes one monitor and can return immediately on OSError. `run_concurrent()` processes all monitors and must assign an ERROR result rather than return it from the exception handler. Both success and failure branches assign `result`; append once after the try/except. If a failed assignment leaves a previous result bound, appending it creates a stale duplicate; if no binding exists, UnboundLocalError occurs. For loops do not create a new local scope. A return inside the collection loop terminates collection early even though the executor waits for submitted tasks. Missing return implicitly returns None despite the list annotation. The invariant for a normally completed cycle is one result per submitted monitor, including ordinary worker failures. Count equality alone does not prove correct content.
+
+## 42. Current engine reference
+The following combines the full Day 3 engine source supplied in chat with the later reviewed interval validation and message correction. It is a reference reconstruction, not a fresh read of the local repository. The return is placed outside the executor context for clarity; the submitted version returned inside the context but outside the loop, which also triggers context cleanup.
+
+```python
+from monitors.base import BaseMonitor
+from schemas.monitoring import MonitoringResult
+from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+import math
+
+class MonitoringEngine:
+    def __init__(self, monitors: list[BaseMonitor],
+                 interval: float = 5.0, max_workers: int = 5) -> None:
+        if not (isinstance(interval, (int, float))
+                and not isinstance(interval, bool)
+                and math.isfinite(interval) and 0 < interval):
+            raise ValueError("Interval must be a positive finite number")
+        if not (isinstance(max_workers, int)
+                and not isinstance(max_workers, bool) and 0 < max_workers):
+            raise ValueError("max_workers must be a positive integer")
+        self.monitors = monitors
+        self._interval = interval
+        self._max_workers = max_workers
+
+    @property
+    def interval(self) -> float:
+        return self._interval
+
+    @property
+    def max_workers(self) -> int:
+        return self._max_workers
+
+    def collect(self, monitor: BaseMonitor) -> MonitoringResult:
+        try:
+            usage = monitor.get_usage()
+        except OSError as e:
+            return MonitoringResult(name=monitor.name, usage=None,
+                status="ERROR", timestamp=datetime.now(timezone.utc), error=str(e))
+        status = monitor.status(usage)
+        return MonitoringResult(name=monitor.name, usage=usage,
+            status=status, timestamp=datetime.now(timezone.utc))
+
+    def run_concurrent(self) -> list[MonitoringResult]:
+        results = []
+        futures = {}
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            for monitor in self.monitors:
+                future = executor.submit(self.collect, monitor)
+                futures[future] = monitor
+            for future in as_completed(futures):
+                monitor = futures[future]
+                try:
+                    result = future.result()
+                except Exception as e:
+                    result = MonitoringResult(name=monitor.name, usage=None,
+                        status="ERROR", timestamp=datetime.now(timezone.utc), error=str(e))
+                results.append(result)
+        return results
+
+    def run_forever(self) -> None:
+        while True:
+            results = self.run_concurrent()
+            for result in results:
+                if result.status == "ERROR":
+                    print(f"{result.name} Status: {result.status}")
+                    print(f"Error: {result.error}\n")
+                else:
+                    print(f"{result.name} Usage: {result.usage}")
+                    print(f"{result.name} Status: {result.status}\n")
+            time.sleep(self.interval)
+```
+
+## 43. Entry point and controlled failure demonstration
+Reference entry point (Windows paths and teaching thresholds; Z is deliberately invalid):
+
+```python
+from monitors.cpu import CPUMonitor
+from monitors.memory import MemoryMonitor
+from monitors.disk import DiskMonitor
+from engine.monitoring import MonitoringEngine
+
+def main():
+    monitors = [CPUMonitor(75, 90), MemoryMonitor(80, 95),
+                DiskMonitor("D:\\", 85, 95), DiskMonitor("Z:\\", 85, 95),
+                DiskMonitor("C:\\", 80, 90)]
+    engine = MonitoringEngine(monitors, interval=5.0)
+    try:
+        engine.run_forever()
+    except KeyboardInterrupt:
+        print("Monitoring Engine Stopped.")
+
+if __name__ == "__main__":
+    main()
+```
+
+Temporary fault_isolation_demo.py uses a test double:
+
+```python
+from monitors.base import BaseMonitor
+from monitors.cpu import CPUMonitor
+from monitors.memory import MemoryMonitor
+from engine.monitoring import MonitoringEngine
+
+class FailingMonitor(BaseMonitor):
+    name = "Failing Monitor"
+    def get_usage(self) -> float:
+        raise RuntimeError("Simulated monitor failure")
+
+def main():
+    engine = MonitoringEngine([CPUMonitor(75, 90), MemoryMonitor(80, 95),
+                               FailingMonitor(70, 90)])
+    for result in engine.run_concurrent():
+        print(result)
+    # For the separate continuous test, replace the for loop with:
+    # try:
+    #     engine.run_forever()
+    # except KeyboardInterrupt:
+    #     print("Monitoring Engine Stopped.")
+
+if __name__ == "__main__":
+    main()
+```
+
+This is a manual test harness, not a production monitor. Keep it out of the normal entry point. Retaining it in version control as a demonstration or ignoring it as a temporary file is a repository policy choice; the session proposed ignoring it until automated tests are introduced.
+
+## 44. Debugging history and lessons
+- Recursive run_forever call removed: the while loop already repeats.
+- Return inside as_completed loop caused one result per cycle; moving it outside restored all five results.
+- Constructor-only validation allowed public reassignment; class-level read-only properties added.
+- Worker validation initially compared the boolean result of isinstance to zero and later inverted the bool exclusion; corrected using type, exclusion and range checks. Explicit keyword arguments avoid confusing interval with max_workers; the exact cause of an initially inconsistent test was not confirmed.
+- Future mapping initially confused insertion and lookup; corrected to futures[future] = monitor.
+- Appending inside except and again afterward could duplicate stale results or raise UnboundLocalError; assigning result in both branches fixed this.
+- Returning an ERROR object inside run_concurrent would terminate the cycle; use assignment and one final list return.
+- Returning None, a number or a RuntimeError object did not directly raise the intended RuntimeError; use raise.
+- The first fault-isolation run showed an uncaught RuntimeError even though the subsequently supplied source had a matching handler. Saving/rerunning resolved it; an unsaved file was suspected but not proven. `inspect.getsource(MonitoringEngine.run_concurrent)` was proposed to inspect the imported method if needed. inspect is a standard-library introspection module; the command was not reported as executed.
+
+## 45. Manual validation evidence
+All results are user-reported, not independently executed against the repository. Day 3 revision score: 41/50 (82%). Continuous real monitoring: 12 cycles, 60 results, 48 healthy and 12 expected invalid-Z errors in the reported run. Graceful shutdown: six cycles, 30 results, 24 healthy and six expected errors, shutdown message without traceback. Six shutdown checks reported passed. Worker configuration: ten checks reported passed (1, 5, 100 accepted; 0, -5, 2.5, string, True, False rejected; public assignment rejected).
+
+Single-cycle deliberate RuntimeError test: Memory 63.4 HEALTHY, Failing Monitor ERROR with usage=None and error='Simulated monitor failure', CPU 13.6 HEALTHY. UTC timestamps were present. Three results returned. Continuous failure test:
+
+| Cycle | CPU % | Memory % | Failing Monitor |
+|---|---:|---:|---|
+| 1 | 29.7 | 63.1 | ERROR |
+| 2 | 6.7 | 63.5 | ERROR |
+| 3 | 5.1 | 63.2 | ERROR |
+| 4 | 3.0 | 63.2 | ERROR |
+
+Four cycles, twelve results, eight healthy measurements and four isolated failures; Ctrl+C shutdown message observed. Seven fault-isolation checks passed. These tests do not establish resilience to hung threads or all possible exceptions.
+
+Final interval checklist: all twelve reported passed. Accepted: 5, 5.0, 0.5. ValueError: 0, -5, True, False, "5", positive infinity, negative infinity, NaN, None. Earlier ordinary interval tests included default, 10, 0.5 and 60. No automated test suite yet.
+
+## 46. Regression benchmark
+| Controlled five one-second waits | Sequential (s) | Concurrent (s) |
+|---|---:|---:|
+| Day 2 mean (two trials) | 5.0025 | 1.0023 |
+| Day 3 regression run | 5.0030 | 1.0036 |
+
+Day 3 speedup = 5.0030 / 1.0036 = approximately 4.99x; elapsed reduction = approximately 79.94%. No noticeable regression in this single timing run. The benchmark previously included result-count assertions; the reported run finished without an assertion traceback. Full content equivalence and statistical performance analysis remain pending. This is simulated waiting, not a general CPU-bound speedup.
+
+## 47. Portability and next milestones
+A Google Cloud Shell Linux run before the Day 3 changes reported all three Windows disk paths as ERROR while CPU and memory succeeded. This is expected for hardcoded Windows paths. Platform-aware configuration is not yet implemented. For future work, platform.system() identifies the OS (Windows/Linux); platform.release() describes its release, not its OS family. Alternatively configure paths explicitly or discover mounted filesystems with psutil.disk_partitions, with appropriate filtering. This is a proposed improvement, not a completed feature.
+
+Next proposed session: rule engine and incident evaluation, then controlled self-healing with safety constraints. Other backlog: network/database collectors, finite measurement validation, enforce monitor identity contract, configuration files, logging with traceback, bounded operation timeouts, automated tests, separation of reporting and orchestration, freshness/cooldown policies, and deployment. No recovery action should be triggered solely by a failed measurement. Day 3 coding scope is complete; documentation and Git commit/push remain wrap-up tasks.
+
+## 48. Interview revision
+- Why instantiate monitors once? Configuration persists while each get_usage call samples fresh data.
+- Fixed delay vs fixed rate? Delay starts after work completes; fixed rate targets scheduled start times.
+- Why reject bool explicitly? bool subclasses int; True otherwise behaves like 1.
+- Why type checks before isfinite? Short-circuiting avoids invalid numeric operations on unsupported values.
+- Why reject infinity? It is not a usable finite sleep duration.
+- Why does except Exception not catch Ctrl+C? KeyboardInterrupt derives from BaseException outside Exception.
+- What does submit return? A Future, not the task result.
+- What does future.result do on worker failure? Re-raises the stored exception in the calling thread.
+- Why map Future to monitor? Preserve identity even when no successful result exists.
+- Does dictionary insertion copy the monitor? No, it stores a reference.
+- Why assign rather than return in the worker handler? The method must collect every monitor's result before returning the list.
+- Why distinguish ERROR from CRITICAL? Unknown measurement is not a measured threshold breach.
+- Why can a broad worker handler be risky? It can hide programming errors without traceback logging and observability.
+- Does graceful shutdown cancel active workers? No; context cleanup waits for submitted work.
+- What does the benchmark prove? Independent simulated waits overlap; it does not establish general production speedup.

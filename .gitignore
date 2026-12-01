@@ -29,3 +29,4 @@ htmlcov/
 property_demo.py
 datetime_demo.py
 dataclass_demo.py
+fault_isolation_demo.py
