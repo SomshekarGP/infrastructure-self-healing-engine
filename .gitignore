@@ -30,3 +30,5 @@ property_demo.py
 datetime_demo.py
 dataclass_demo.py
 fault_isolation_demo.py
+enum_validation_demo.py
+incident_validation_demo.py

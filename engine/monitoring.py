@@ -2,6 +2,7 @@ from monitors.base import BaseMonitor
 from schemas.monitoring import MonitoringResult
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from schemas.enums import MonitorStatus
 import time
 import math
 
@@ -25,7 +26,7 @@ class MonitoringEngine:
                 "max_workers must be a positive integer"
             ) 
         
-        self.monitors = monitors
+        self.monitors = monitors.copy()
         self._interval = interval
         self._max_workers = max_workers
 
@@ -46,7 +47,7 @@ class MonitoringEngine:
             return MonitoringResult(
                 name=monitor.name, 
                 usage=None,
-                status="ERROR",
+                status=MonitorStatus.ERROR,
                 timestamp=datetime.now(timezone.utc),
                 error=str(e)
                 )
@@ -78,7 +79,7 @@ class MonitoringEngine:
                      result = MonitoringResult(
                         name=monitor.name, 
                         usage=None,
-                        status="ERROR",
+                        status=MonitorStatus.ERROR,
                         timestamp=datetime.now(timezone.utc),
                         error=str(e)
                         )
@@ -92,12 +93,12 @@ class MonitoringEngine:
             results = self.run_concurrent()
 
             for result in results:
-                if result.status == "ERROR":
-                    print(f"{result.name} Status: {result.status}")
+                if result.status == MonitorStatus.ERROR:
+                    print(f"{result.name} Status: {result.status.value}")
                     print(f"Error: {result.error}\n")
                 else:
                     print(f"{result.name} Usage: {result.usage}")
-                    print(f"{result.name} Status: {result.status}\n")
+                    print(f"{result.name} Status: {result.status.value}\n")
 
             time.sleep(self.interval)
 

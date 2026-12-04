@@ -1,7 +1,7 @@
 # Infrastructure Monitoring and Self-Healing Engine
-Project 02 | Days 1–3 | Revision 3.0 | 2 December 2026
+Project 02 | Days 1–4 | Revision 4.0 | 5 December 2026
 
-**Reading note:** Sections 1–22 preserve Day 1 history; sections 23–33 preserve Day 2 history. Sections 34–48 describe the current Day 3 architecture and supersede earlier scope statements.
+**Reading note:** Sections 1–22 preserve Day 1 history; sections 23–33 preserve Day 2 history. Sections 34–48 preserve Day 3 history. Sections 49–63 describe the current Day 4 checkpoint and supersede earlier scope statements.
 
 ## 1. Purpose and scope
 Build a local resource monitoring engine that can eventually detect incidents and execute controlled recovery actions. Current scope is read-only CPU, memory and filesystem capacity monitoring. Recovery, remote monitoring, scheduling and concurrency are not implemented. The initial thresholds are teaching defaults, not production recommendations.
@@ -685,3 +685,262 @@ Next proposed session: rule engine and incident evaluation, then controlled self
 - Why can a broad worker handler be risky? It can hide programming errors without traceback logging and observability.
 - Does graceful shutdown cancel active workers? No; context cleanup waits for submitted work.
 - What does the benchmark prove? Independent simulated waits overlap; it does not establish general production speedup.
+
+# Day 4 — Cross-platform monitoring, enums and incident lifecycle
+
+## 49. Current scope and architecture
+Day 4 (5 December 2026 local time) completes OS-aware disk configuration, defensive list copying, enum-based monitoring statuses and a validated immutable Incident model. Sections 1–48 are historical. The rule engine has been designed but not implemented or integrated. Monitoring remains read-only.
+
+```text
+main.py -> OS-specific monitor configuration
+        -> MonitoringEngine -> concurrent collect -> MonitoringResult
+                                                   |
+                                      planned RuleEngine
+                                                   |
+                                      Incident (model implemented)
+                                                   |
+                                      future controlled recovery
+```
+
+New modules: `schemas/enums.py` and `schemas/incident.py`. `engine/rules.py` is planned, not confirmed created. All new imports are standard library; no new dependency is required.
+
+## 50. Platform-aware configuration
+`platform.system()` returns the OS family (Windows, Linux, Darwin); `platform.release()` returns the OS release and `platform.machine()` identifies the machine architecture. Do not pass a disk path to system(). Use equality (`==`) rather than identity (`is`) to compare strings: equal strings need not be the same object. The composition root main.py selects paths; DiskMonitor remains responsible only for collecting usage for its supplied path. This keeps the engine platform-independent.
+
+Reference configuration reconstructed from the submitted code and subsequent correction:
+
+```python
+import platform
+from monitors.cpu import CPUMonitor
+from monitors.memory import MemoryMonitor
+from monitors.disk import DiskMonitor
+from engine.monitoring import MonitoringEngine
+
+def main():
+    monitors = [CPUMonitor(75, 90), MemoryMonitor(80, 95)]
+    os_name = platform.system()
+    if os_name == "Windows":
+        monitors.append(DiskMonitor("D:\\", 85, 90))
+        monitors.append(DiskMonitor("C:\\", 80, 90))
+    elif os_name == "Linux":
+        monitors.append(DiskMonitor("/", 80, 90))
+    engine = MonitoringEngine(monitors, max_workers=5)
+    try:
+        engine.run_forever()
+    except KeyboardInterrupt:
+        print("Monitoring Engine Stopped.")
+
+if __name__ == "__main__":
+    main()
+```
+
+The intentionally invalid Z drive is removed from normal configuration. The last submitted D drive critical threshold was 90 rather than the previous 95; confirm whether intentional. Windows still assumes C and D exist; Linux monitors only root. Other OS families receive CPU and memory only in this reference. Automatic mount discovery is deferred. Eight portability checks were reported passed across Windows and Linux; exact final source was not independently read.
+
+## 51. Aliasing, shallow copying and defensive copying
+Assignment `self.monitors = monitors` stores the same list reference. Appending to the caller's list before the first cycle affects every subsequent cycle. The new `self.monitors = monitors.copy()` creates an independent outer list while retaining references to the same monitor objects. This protects against caller-side append/clear, not changes to a monitor's path or configuration. A property without a setter does not prevent mutation of a returned list. Deep copying recursively copies supported nested objects and is not necessary for this ownership policy; some resources cannot be deep-copied safely.
+
+```python
+a = [[10, 20], [30, 40]]
+b = a.copy()
+a[0].append(50)
+a.append([60, 70])
+# a: [[10, 20, 50], [30, 40], [60, 70]]
+# b: [[10, 20, 50], [30, 40]]
+# a is b: False; a[0] is b[0]: True
+```
+
+In our engine, changing a shared DiskMonitor.path affects both lists; appending a CPU monitor to the original list does not affect the copied list. The engine's own public list is still mutable; avoid concurrent modifications.
+
+## 52. Enumerations and the internal status contract
+The standard-library `enum.Enum` defines named members with controlled values. Regular Enum members are not equal to their underlying strings. `.name` is the member name, `.value` is its stored value. `MonitorStatus.CRITICAL` retrieves a member; `MonitorStatus["CRITICAL"]` looks up a name; `MonitorStatus("CRITICAL")` looks up a value. Invalid attribute/name/value lookups raise AttributeError/KeyError/ValueError respectively. Unlike regular Enum, StrEnum has string behavior; we chose regular Enum for explicit separation.
+
+Reference enum definitions (exact final file not re-read):
+
+```python
+from enum import Enum
+
+class MonitorStatus(Enum):
+    HEALTHY = "HEALTHY"
+    WARNING = "WARNING"
+    CRITICAL = "CRITICAL"
+    ERROR = "ERROR"
+
+class IncidentType(Enum):
+    RESOURCE_CRITICAL = "RESOURCE_CRITICAL"
+    MONITORING_FAILURE = "MONITORING_FAILURE"
+
+class IncidentStatus(Enum):
+    OPEN = "OPEN"
+    RESOLVED = "RESOLVED"
+```
+
+Keep enum members inside business logic and convert to `.value` at display or serialization boundaries. This prevents accidental mixing of strings and members. A type annotation alone does not enforce the contract.
+
+## 53. Migrating classification and structured results
+`BaseMonitor.status` now returns MonitorStatus members, not strings:
+
+```python
+def status(self, usage: float) -> MonitorStatus:
+    if usage < self.warning:
+        return MonitorStatus.HEALTHY
+    elif usage < self.critical:
+        return MonitorStatus.WARNING
+    return MonitorStatus.CRITICAL
+```
+
+Import MonitorStatus from schemas.enums. The frozen MonitoringResult retains name, usage, timestamp and optional error fields, changes `status: MonitorStatus`, and adds a post-init type check:
+
+```python
+def __post_init__(self) -> None:
+    if not isinstance(self.status, MonitorStatus):
+        raise TypeError("Status must be a MonitorStatus enum member.")
+```
+
+The message above is illustrative. `__post_init__` runs after the generated dataclass initializer; it is suitable for runtime validation. `from enums import MonitorStatus` incorrectly searches for a top-level module; use `from schemas.enums import MonitorStatus` or a relative import within schemas. Eight enum validation checks were reported passed: four members accepted, string, member.value, integer and None rejected. Usage range, timestamp type and status/usage consistency are not yet enforced by this schema.
+
+## 54. Engine migration and exception boundaries
+The Day 3 reference engine in section 42 is superseded by these changes: import MonitorStatus; copy the monitor list; construct ERROR results using MonitorStatus.ERROR in both collect and the future handler; pass the member returned by monitor.status directly to successful results; compare against MonitorStatus.ERROR; print result.status.value in both presentation branches. All other Day 3 scheduling and configuration behavior remains unchanged in the reviewed implementation.
+
+Using `.value` internally would cause MonitoringResult.__post_init__ to reject the string. If collect raises TypeError, future.result re-raises it; if the handler constructs another invalid result, that handler's exception escapes rather than being caught by the same except. The user corrected the five enum migration locations and reported all eight implementation checks and ten integration checks passed, including controlled failure isolation, graceful shutdown and benchmark count assertions. Exact new benchmark timings were not supplied; approximately five seconds sequential and one second concurrent were reported.
+
+## 55. Observation versus incident
+A MonitoringResult represents one observation; an Incident represents a detected problem with a lifecycle. Multiple observations may produce one incident. We chose a frozen dataclass for stable snapshots, and `dataclasses.replace()` for transitions rather than mutating fields. The new object represents the same logical incident when its UUID is preserved. A new independent incident gets a new UUID. Retaining old snapshots or persisting incident history requires additional storage; replace alone does not create a history database.
+
+## 56. UUIDs and default factories
+`uuid.UUID` is the identifier type; `uuid.uuid4()` generates a random version-4 UUID. Its 128-bit representation includes version and variant bits; collisions are extremely unlikely, not impossible. `str(identifier)` produces its textual representation; the UUID object is not equal to that string. `UUID(text)` parses a valid UUID string.
+
+`field(default_factory=uuid4)` passes a callable, invoked when a constructor needs a default. `uuid4()` evaluated directly as a field default would reuse the same value. `field(default_factory=uuid4())` passes a UUID rather than a callable and fails when the factory is needed. An explicit identifier bypasses the factory. replace passes existing init fields to the new constructor, so it preserves the UUID unless explicitly overridden.
+
+`field(default_factory=lambda: datetime.now(timezone.utc))` similarly evaluates the clock per instance. A lambda is an anonymous expression-based function; this one accepts no arguments. It is equivalent to a named zero-argument function returning the UTC timestamp. Calling datetime.now at class definition instead would freeze the default time at import.
+
+## 57. Immutable lifecycle and replace
+`replace(incident, status=IncidentStatus.RESOLVED, resolved_at=timestamp)` creates a new object, invokes its generated constructor and post-init validation, and preserves unspecified fields. It is shallow, not a deep copy. Rebinding a variable is allowed even when its object is frozen. Direct field assignment raises FrozenInstanceError (an AttributeError subclass). Two different objects can compare equal if all dataclass fields match; `replace(incident)` normally creates a distinct but equal object. Failed replacement leaves the original unchanged. The future rule engine must update its stored reference when resolving an incident.
+
+## 58. Incident validation and timezone awareness
+TypeError signals an incompatible type; ValueError signals an unacceptable value or field combination of otherwise acceptable types. Optional datetime means datetime or None; None is a value, type(None) is its class. `isinstance(value, (datetime, type(None)))` is an alternative to a guarded check. `isinstance(value, None)` is invalid. Use `is None` and `is not None` for singleton checks.
+
+Validation order: types first, timezone awareness second, lifecycle third. This avoids calling datetime methods on strings or None and avoids naive/aware ordering errors. `dt.utcoffset` is a bound method; `dt.utcoffset()` returns an offset or None. `resolved_at is not None and resolved_at.utcoffset() is None` short-circuits for OPEN incidents. Reversing operands attempts to call a method on None and raises AttributeError. UTC defaults are aware. The model accepts other aware zones; same-tzinfo daylight-saving fold comparisons can be ambiguous, so normalize to UTC for robust future chronological comparisons or explicitly restrict timestamps to UTC. Random UUIDs are not chronological; sort by timestamps instead.
+
+## 59. Incident reference implementation
+Based on the full user-submitted class and subsequently reported corrected exception messages. Formatting is normalized; this is not a fresh repository read.
+
+```python
+from dataclasses import dataclass, field
+from uuid import UUID, uuid4
+from datetime import datetime, timezone
+from schemas.enums import IncidentType, IncidentStatus
+
+@dataclass(frozen=True)
+class Incident:
+    monitor_name: str
+    incident_type: IncidentType
+    status: IncidentStatus = IncidentStatus.OPEN
+    incident_id: UUID = field(default_factory=uuid4)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    resolved_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.monitor_name, str):
+            raise TypeError("Monitor name must be a string type.")
+        if not isinstance(self.incident_type, IncidentType):
+            raise TypeError("Incident type must be an IncidentType enum member.")
+        if not isinstance(self.status, IncidentStatus):
+            raise TypeError("Incident status must be an IncidentStatus enum member.")
+        if not isinstance(self.incident_id, UUID):
+            raise TypeError("Incident id must be a UUID object.")
+        if not isinstance(self.created_at, datetime):
+            raise TypeError("Created At must be a datetime object.")
+        if self.resolved_at is not None and not isinstance(self.resolved_at, datetime):
+            raise TypeError("Resolved At must be a datetime object or None.")
+        if self.created_at.utcoffset() is None:
+            raise ValueError("Created At must be a TimeZone-aware datetime.")
+        if self.resolved_at is not None and self.resolved_at.utcoffset() is None:
+            raise ValueError("Resolved At must be a timezone-aware datetime.")
+        if self.status == IncidentStatus.OPEN and self.resolved_at is not None:
+            raise ValueError("OPEN incidents cannot have a resolution timestamp.")
+        if self.status == IncidentStatus.RESOLVED and self.resolved_at is None:
+            raise ValueError("RESOLVED incidents must have a resolution timestamp.")
+        if self.status == IncidentStatus.RESOLVED and self.resolved_at < self.created_at:
+            raise ValueError("Resolution cannot precede creation.")
+```
+
+Required fields precede default fields. `status: IncidentStatus = IncidentStatus.OPEN` distinguishes the type annotation from the default value. `resolved_at: datetime | None = None` is both nullable and omittable. OPEN requires no resolution timestamp; RESOLVED requires one no earlier than creation. Equal timestamps are permitted. Blank monitor names remain accepted.
+
+## 60. Testing techniques and evidence
+Use `assert` for temporary test checks, not essential runtime validation: optimized execution may disable assertions. In `try/except/else`, else executes when the try block finishes without an exception. Raise AssertionError in else when an expected exception was not raised. Dictionary unpacking dynamically supplies keyword arguments: `replace(incident, **{"status": "OPEN"})` is equivalent to `replace(incident, status="OPEN")`. `timedelta(seconds=10)` represents a duration; subtract it from created_at to create a deterministic invalid resolution timestamp. Isolate each rule by keeping other inputs valid.
+
+All eight Incident testing stages passed according to user reports and terminal output:
+
+| Stage | Evidence |
+|---|---|
+| Normal creation | Seven reported checks: CPU, type, OPEN, UUID, aware UTC, None resolution, no exception |
+| UUID uniqueness | Two independently generated distinct IDs for identical monitor/type |
+| Immutability | FrozenInstanceError caught |
+| Field types | Six invalid fields rejected with TypeError |
+| Timezone | Naive creation and resolution rejected with ValueError |
+| Lifecycle | OPEN with timestamp, RESOLVED without timestamp, earlier resolution rejected |
+| Valid resolution | Later and equal timestamps accepted |
+| Preservation | UUID and creation timestamp preserved, distinct object, original OPEN unchanged |
+
+Example negative test:
+
+```python
+from dataclasses import replace
+from datetime import timedelta
+try:
+    replace(incident, status=IncidentStatus.RESOLVED,
+            resolved_at=incident.created_at - timedelta(seconds=10))
+except ValueError as e:
+    print(f"PASS: {e}")
+else:
+    raise AssertionError("Earlier resolution accepted")
+```
+
+Example positive transition:
+
+```python
+resolved = replace(incident, status=IncidentStatus.RESOLVED,
+                   resolved_at=incident.created_at + timedelta(seconds=10))
+assert resolved.incident_id == incident.incident_id
+assert resolved.created_at == incident.created_at
+assert resolved is not incident
+assert incident.status == IncidentStatus.OPEN
+assert incident.resolved_at is None
+```
+
+Temporary enum_validation_demo.py and incident_validation_demo.py are intended to be ignored; permanent pytest tests are future work. The reported tests are not exhaustive or independently rerun here.
+
+## 61. Planned RuleEngine — agreed detection rules
+The rule engine is stateful, unlike per-observation classification. Instantiate it once, outside the monitoring loop. Maintain independent critical_counts and error_counts dictionaries keyed by monitor name, and active_incidents keyed by `(monitor_name, incident_type)`. Tuple keys are hashable when their elements are hashable; a list is not hashable. Distinct incident types can coexist for one monitor.
+
+| Observation | Critical count | Error count |
+|---|---|---|
+| HEALTHY | Reset | Reset |
+| WARNING | Reset | Reset |
+| CRITICAL | Increment | Reset |
+| ERROR | Preserve | Increment |
+
+Create a RESOURCE_CRITICAL incident after three critical observations without an intervening valid noncritical observation; ERROR does not reset the critical count, so this is not strictly three consecutive cycles. Create a MONITORING_FAILURE incident after three consecutive errors. Reset the relevant count after incident creation, and check active incidents before creating another. Duplicate suppression reset behavior still needs a decision. A failed observation is not proof of resource overload. Preserving counts through long gaps may make evidence stale; freshness policy is needed before any recovery action. Monitor names must be unique for this keying scheme; enforcement is pending.
+
+Example: CRITICAL, CRITICAL, HEALTHY, CRITICAL, CRITICAL yields no incident. CRITICAL, ERROR, CRITICAL, CRITICAL can trigger a resource incident under the agreed preservation policy. Do not interpret this as permission to perform recovery. Resolution policy is open: resolve a resource incident on WARNING (no longer critical) or only on HEALTHY? Also finalize monitoring-failure resolution, duplicate counter reset, and lifecycle event reporting before implementation. No rules.py implementation has been verified.
+
+## 62. Interview revision and debugging lessons
+- Why use platform.system instead of release? OS family versus release version.
+- Why use == for OS names? Value equality, not object identity.
+- Why copy the monitor list? Prevent caller-side structural mutation while sharing existing monitor objects.
+- Does a shallow copy copy nested objects? No; nested references are shared.
+- Why use Enum internally? Controlled status vocabulary and explicit boundary conversion.
+- Does a type annotation enforce runtime types? No; post-init validation does.
+- Why default_factory instead of calling uuid4 in the declaration? Generate a fresh default per instance.
+- Why preserve UUID on replace? Logical incident identity survives object replacement.
+- Why is replace not mutation? It constructs and validates a new object; the original stays intact.
+- Why guard None before calling utcoffset? Short-circuit evaluation prevents AttributeError.
+- Why validate timezone before chronological comparisons? Avoid naive/aware comparison failures.
+- Why use separate counters per monitor and incident type? Avoid combining unrelated failures.
+- Why preserve critical count on ERROR? No valid reading disproves criticality; this is a chosen policy with freshness risks.
+- Why not catch BaseException to keep the loop running? It can swallow shutdown signals.
+
+Day 4 revision score: 37.5/50 (75%), excluding follow-up exercises. Main learning gaps were shallow-copy reference semantics, enum member versus value, and validation order; follow-up exercises addressed these. Common corrected mistakes included passing a path to platform.system, comparing strings with is, assigning a read-only property, using .value internally, importing enums as a top-level module, using None as isinstance's second argument, and comparing the utcoffset method rather than calling it.
+
+## 63. Checkpoint and next session
+Completed: portability, defensive copying, enum migration, Incident model and all eight manual Incident test stages. Rule architecture discussion is complete only for the agreed detection rules; resolution remains undecided. Resume with Step 6: finalize resolution policy, implement RuleEngine counters and deduplication, test deterministic sequences, then integrate with monitoring. No recovery, persistence, network/database collectors, remote monitoring, production logging or automated test suite yet. Existing worker timeout, measurement validation, monitor identity and configuration upper-bound limitations remain. Git status showed five modified tracked files and two new schema files; unstaged diff summary 31 insertions and 16 deletions excludes untracked files. Documentation update, staged review, commit and push are pending at this checkpoint.

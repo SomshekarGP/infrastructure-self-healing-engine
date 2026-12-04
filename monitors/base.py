@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from schemas.enums import MonitorStatus
 
 class BaseMonitor(ABC):
 
@@ -23,11 +24,11 @@ class BaseMonitor(ABC):
     def get_usage(self) -> float:
         pass
 
-    def status(self, usage: float) -> str:
+    def status(self, usage: float) -> MonitorStatus:
 
         if usage < self.warning:
-            return "HEALTHY"
+            return MonitorStatus.HEALTHY
         elif usage < self.critical:
-            return "WARNING"
+            return MonitorStatus.WARNING
         else:
-            return "CRITICAL"
+            return MonitorStatus.CRITICAL
